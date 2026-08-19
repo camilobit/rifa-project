@@ -10,6 +10,27 @@
  * Lo que sigue en localStorage (a propósito, porque tiene sentido que sea
  * por-dispositivo): la sesión del admin, preferencias de UI y borradores
  * de formularios en progreso.
+ *
+ * ============================================================
+ * CAPAS DE PROTECCIÓN CONTRA PÉRDIDA ACCIDENTAL DE DATOS
+ * ============================================================
+ * Después de un incidente donde una inicialización defectuosa sobrescribió
+ * ventas reales con datos en blanco, se agregaron varias capas de defensa:
+ *
+ * 1. initializeRifaData() SOLO crea una rifa en blanco si el documento
+ *    genuinamente nunca existió. Cualquier error de lectura o formato
+ *    inesperado se repara conservando lo existente, nunca se sobrescribe
+ *    a ciegas.
+ * 2. setNumbers() rechaza cualquier escritura que reduzca la cantidad de
+ *    números vendidos en más de 1 de una sola vez (ninguna acción legítima
+ *    de la app cambia más de un número por operación).
+ * 3. Cada escritura exitosa también guarda una copia en la colección
+ *    `rifa_history` (solo agregar, nunca se edita/borra) como auditoría.
+ * 4. Las reglas de seguridad de Firestore (ver firestore.rules) repiten
+ *    estas mismas validaciones DENTRO de la base de datos, así que aunque
+ *    hubiera un bug futuro en este archivo, Firestore igual rechazaría el
+ *    borrado masivo. Es indispensable publicar ese archivo de reglas en la
+ *    consola de Firebase — ver SEGURIDAD.md para instrucciones.
  */
 
 import {
@@ -17,6 +38,7 @@ import {
   getDoc,
   setDoc,
   onSnapshot,
+  collection,
 } from 'firebase/firestore';
 import { db, isFirebaseConfigured } from './firebaseConfig';
 import { STORAGE_KEYS, RIFA_CONFIG } from '../config/app.config';
@@ -29,6 +51,9 @@ import RifaService from './rifaService';
 // referencia queda en null y cada método lo detecta antes de usarla,
 // mostrando un error claro en vez de una excepción sin controlar.
 const RIFA_DOC_REF = isFirebaseConfigured ? doc(db, 'rifa', 'main') : null;
+const HISTORY_COLLECTION_REF = isFirebaseConfigured
+  ? collection(db, 'rifa_history')
+  : null;
 
 const FIREBASE_NOT_CONFIGURED_MSG =
   'Firebase no está configurado. Completa las variables VITE_FIREBASE_* en tu archivo .env (ver .env.example) y en las variables de entorno de Vercel, luego vuelve a desplegar.';
@@ -36,20 +61,56 @@ const FIREBASE_NOT_CONFIGURED_MSG =
 class StorageService {
   /**
    * Inicializa el estado global de la rifa en Firestore.
-   * Si no existe, crea uno nuevo con los 100 números disponibles.
-   * @returns {Promise<Object>} Estado inicial de rifa
+   *
+   * REGLA DE ORO: solo se crea una rifa "en blanco" (100 números
+   * disponibles) cuando el documento REALMENTE no existe todavía en
+   * Firestore (primera vez que se usa la app). Cualquier otro caso —error
+   * de lectura, datos con formato inesperado, etc— NUNCA sobrescribe a
+   * ciegas, para no perder ventas ya registradas.
+   *
+   * @returns {Promise<Object>} Estado de la rifa (existente o recién creado)
    */
   static async initializeRifaData() {
     if (!RIFA_DOC_REF) {
       throw new Error(FIREBASE_NOT_CONFIGURED_MSG);
     }
 
-    const existingData = await this.getRifaData();
-
-    if (existingData && this.isValidRifaData(existingData)) {
-      return existingData;
+    let snapshot;
+    try {
+      snapshot = await getDoc(RIFA_DOC_REF);
+    } catch (error) {
+      // Un error de lectura (red, permisos, etc) NUNCA debe interpretarse
+      // como "la rifa no existe". Se detiene aquí, sin tocar Firestore,
+      // y se avisa con un mensaje claro en vez de arriesgar los datos.
+      console.error('Error al leer datos de rifa (Firestore):', error);
+      throw new Error(
+        'No se pudo conectar con la base de datos de la rifa. Verifica tu conexión a internet e intenta de nuevo. Por seguridad, no se modificó ningún dato.'
+      );
     }
 
+    if (snapshot.exists()) {
+      const data = snapshot.data();
+
+      if (this.isValidRifaData(data)) {
+        return data;
+      }
+
+      // El documento existe pero no tiene exactamente la forma esperada
+      // (por ejemplo, tras un cambio manual, una migración, o un bug
+      // anterior). En vez de reemplazarlo por datos en blanco, se repara
+      // de forma conservadora, preservando cada número que ya tenga datos
+      // de comprador o esté vendido.
+      console.warn(
+        'Los datos de la rifa no tienen el formato esperado. Reparando sin perder ventas existentes.',
+        data
+      );
+      const repaired = this.repairRifaData(data);
+      await this.setRifaData(repaired);
+      return repaired;
+    }
+
+    // Este es el ÚNICO caso legítimo para crear la rifa desde cero: el
+    // documento genuinamente no existe (primera vez que se usa la app).
     const initialData = {
       version: '1.0',
       createdAt: new Date().toISOString(),
@@ -75,8 +136,43 @@ class StorageService {
   }
 
   /**
+   * Repara datos de rifa con formato inesperado SIN perder ventas.
+   * Reconstruye el array de 100 números (00-99) tomando, para cada
+   * número, los datos existentes si los hay (comprador, estado, etc) y
+   * completando con "disponible" únicamente los que falten.
+   * @param {Object} data - Datos existentes (posiblemente incompletos)
+   * @returns {Object} Datos reparados y completos
+   */
+  static repairRifaData(data) {
+    const existingNumbers = Array.isArray(data?.numbers) ? data.numbers : [];
+    const byNumber = new Map(
+      existingNumbers
+        .filter((n) => n && typeof n.number === 'string')
+        .map((n) => [n.number, n])
+    );
+
+    const numbers = RifaService.generateNumbers().map(
+      (num) => byNumber.get(num) || RifaService.createNumberData(num)
+    );
+
+    const stats = RifaService.calculateStats(numbers);
+
+    return {
+      version: data?.version || '1.0',
+      createdAt: data?.createdAt || new Date().toISOString(),
+      lastUpdated: new Date().toISOString(),
+      numbers,
+      metadata: {
+        totalNumbers: stats.total,
+        totalSold: stats.sold,
+        totalRevenue: stats.revenue,
+      },
+    };
+  }
+
+  /**
    * Obtiene todos los datos de rifa desde Firestore (lectura única)
-   * @returns {Promise<Object|null>} Datos de rifa o null si no existe
+   * @returns {Promise<Object|null>} Datos de rifa o null si no existe o falló la lectura
    */
   static async getRifaData() {
     if (!RIFA_DOC_REF) {
@@ -116,6 +212,26 @@ class StorageService {
   }
 
   /**
+   * Guarda una copia de auditoría en la colección `rifa_history`.
+   * Es "best effort": si falla, se registra en consola pero NUNCA bloquea
+   * ni revierte la operación principal (guardar el historial es un
+   * extra, no debe poner en riesgo el flujo normal de la app).
+   * @param {Object} data - Snapshot completo a archivar
+   */
+  static async writeHistorySnapshot(data) {
+    if (!HISTORY_COLLECTION_REF) return;
+    try {
+      const snapshotRef = doc(HISTORY_COLLECTION_REF);
+      await setDoc(snapshotRef, {
+        ...data,
+        snapshotAt: new Date().toISOString(),
+      });
+    } catch (error) {
+      console.error('No se pudo guardar snapshot de historial (no crítico):', error);
+    }
+  }
+
+  /**
    * Se suscribe a cambios en tiempo real del documento de la rifa.
    * Así, si el admin aprueba una solicitud, el cliente lo ve reflejado
    * sin recargar la página (y viceversa).
@@ -150,22 +266,62 @@ class StorageService {
   }
 
   /**
-   * Actualiza el array de números en Firestore
+   * Actualiza el array de números en Firestore, con dos salvaguardas
+   * antes de escribir:
+   *  1) El array debe tener exactamente 100 elementos.
+   *  2) La cantidad de números vendidos no puede bajar en más de 1 de una
+   *     sola vez (ninguna acción legítima de la app cambia más de un
+   *     número por operación; una caída mayor es señal de un borrado
+   *     accidental o de datos corruptos, y se bloquea).
+   * Si getRifaData() falla al leer el estado actual, se aborta sin
+   * escribir nada, para no arriesgar los datos existentes.
    * @param {Array} numbers - Nuevo array de números
    * @returns {Promise<boolean>} Éxito de la operación
    */
   static async setNumbers(numbers) {
-    const data = (await this.getRifaData()) || (await this.initializeRifaData());
-    data.numbers = numbers;
+    const existing = await this.getRifaData();
 
-    const stats = RifaService.calculateStats(numbers);
-    data.metadata = {
-      totalNumbers: stats.total,
-      totalSold: stats.sold,
-      totalRevenue: stats.revenue,
+    if (!existing) {
+      console.error(
+        'No se pudo leer el estado actual de la rifa antes de guardar; se aborta para no arriesgar los datos existentes.'
+      );
+      return false;
+    }
+
+    if (!Array.isArray(numbers) || numbers.length !== RIFA_CONFIG.TOTAL_NUMBERS) {
+      console.error(
+        `Bloqueado: se intentó guardar ${numbers?.length ?? 0} números en vez de ${RIFA_CONFIG.TOTAL_NUMBERS}. No se guardó nada.`
+      );
+      return false;
+    }
+
+    const newStats = RifaService.calculateStats(numbers);
+    const currentSold = existing.metadata?.totalSold ?? 0;
+
+    if (newStats.sold < currentSold - 1) {
+      console.error(
+        `Bloqueado por seguridad: esta operación reduciría los números vendidos de ${currentSold} a ${newStats.sold} de una sola vez. Ninguna acción normal de la app hace eso, así que se aborta para proteger los datos. Si esto es intencional (por ejemplo, una limpieza manual), hazlo desde la consola de Firebase directamente.`
+      );
+      return false;
+    }
+
+    const data = {
+      ...existing,
+      numbers,
+      metadata: {
+        totalNumbers: newStats.total,
+        totalSold: newStats.sold,
+        totalRevenue: newStats.revenue,
+      },
     };
 
-    return this.setRifaData(data);
+    const saved = await this.setRifaData(data);
+    if (saved) {
+      // No se espera (await) a propósito: el historial no debe demorar
+      // ni poder bloquear la operación principal del usuario.
+      this.writeHistorySnapshot(data);
+    }
+    return saved;
   }
 
   /**
@@ -372,7 +528,7 @@ class StorageService {
     try {
       if (importedData.rifaData) {
         if (!this.isValidRifaData(importedData.rifaData)) {
-          console.error('Datos de rifa inválidos');
+          console.error('Datos de rifa inválidos, no se importó nada.');
           return false;
         }
         await this.setRifaData(importedData.rifaData);

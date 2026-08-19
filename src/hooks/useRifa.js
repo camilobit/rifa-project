@@ -335,6 +335,59 @@ export const useRifa = () => {
     setError(null);
   }, []);
 
+  /**
+   * Descarga un backup JSON completo de la rifa (datos actuales tal como
+   * están en Firestore en este momento). Úsalo antes de hacer cambios
+   * grandes, o simplemente cada cierto tiempo como respaldo manual.
+   */
+  const downloadBackup = useCallback(async () => {
+    try {
+      const url = await StorageService.createBackup();
+      const link = document.createElement('a');
+      link.href = url;
+      const dateStr = new Date().toISOString().slice(0, 10);
+      link.download = `rifa-backup-${dateStr}.json`;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      URL.revokeObjectURL(url);
+      return true;
+    } catch (err) {
+      setError('No se pudo generar el backup.');
+      return false;
+    }
+  }, []);
+
+  /**
+   * Restaura la rifa desde un archivo de backup JSON previamente
+   * descargado con downloadBackup(). Sobrescribe los datos actuales, así
+   * que se recomienda confirmar con el usuario antes de llamar a esto.
+   */
+  const restoreFromBackupFile = useCallback(async (file) => {
+    try {
+      const success = await StorageService.restoreFromBackup(file);
+      if (!success) {
+        setError(
+          'El archivo de backup no es válido o no tiene el formato esperado.'
+        );
+        return false;
+      }
+
+      // Refrescar el estado local con lo que quedó en Firestore tras
+      // restaurar (la suscripción en tiempo real también lo haría, pero
+      // esto da una confirmación inmediata sin esperar).
+      const data = await StorageService.getRifaData();
+      if (data) {
+        setNumbers(data.numbers || []);
+        setStats(RifaService.calculateStats(data.numbers || []));
+      }
+      return true;
+    } catch (err) {
+      setError(`Error al restaurar el backup: ${err.message || ''}`);
+      return false;
+    }
+  }, []);
+
   return {
     // Estado
     numbers,
@@ -367,6 +420,8 @@ export const useRifa = () => {
     // Funciones de exportación
     exportAsJSON,
     exportAsCSV,
+    downloadBackup,
+    restoreFromBackupFile,
 
     // Utilidades
     clearError,

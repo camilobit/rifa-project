@@ -1,0 +1,60 @@
+rules_version = '2';
+
+// ============================================================
+// REGLAS DE SEGURIDAD DE FIRESTORE — Gran Rifa Solidaria
+// ============================================================
+// Cómo aplicar estas reglas (hazlo AHORA, es el paso más importante):
+//   1. Ve a https://console.firebase.google.com → tu proyecto
+//   2. Firestore Database → pestaña "Reglas"
+//   3. BORRA todo el contenido actual y PEGA este archivo completo
+//   4. Clic en "Publicar"
+//
+// Sin este paso, sigues expuesto: aunque el código de la app ya tenga
+// las protecciones, cualquiera que tenga tu projectId podría escribir
+// directamente en Firestore sin pasar por tu app. Estas reglas son la
+// última línea de defensa, dentro de la propia base de datos.
+// ============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Documento principal: los 100 números de la rifa
+    match /rifa/{docId} {
+      allow read: if true;
+
+      // Crear el documento por primera vez (solo debería ocurrir una vez,
+      // la primera vez que se usa la app): debe tener exactamente 100
+      // números y empezar sin ventas.
+      allow create: if request.resource.data.numbers.size() == 100
+                    && request.resource.data.metadata.totalSold == 0;
+
+      // Actualizar: SIEMPRE debe conservar 100 números, y la cantidad de
+      // vendidos NUNCA puede bajar en más de 1 de una sola escritura.
+      // Esto es justo lo que habría bloqueado el incidente anterior: una
+      // escritura que intentara poner "totalSold: 0" habiendo ventas
+      // reales sería rechazada aquí mismo, sin importar qué bug la causó.
+      allow update: if request.resource.data.numbers.size() == 100
+                    && request.resource.data.metadata.totalSold
+                       >= resource.data.metadata.totalSold - 1;
+
+      // El documento de la rifa nunca se borra desde el cliente. Si algún
+      // día realmente necesitas borrarlo (por ejemplo, para empezar una
+      // rifa completamente nueva), hazlo manualmente desde la consola de
+      // Firebase, nunca desde la app.
+      allow delete: if false;
+    }
+
+    // Historial de auditoría: se agregan snapshots automáticamente en
+    // cada cambio, pero nunca se editan ni se borran desde el cliente
+    // (así queda un rastro confiable si algo raro pasa).
+    match /rifa_history/{docId} {
+      allow read: if true;
+      allow create: if true;
+      allow update, delete: if false;
+    }
+
+    // Cualquier otra ruta que no esté explícitamente permitida arriba
+    // queda bloqueada por defecto (comportamiento estándar de Firestore
+    // cuando ninguna regla coincide).
+  }
+}

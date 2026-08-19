@@ -28,6 +28,8 @@ function App() {
     filterByStates,
     searchNumbers,
     getHistory,
+    downloadBackup,
+    restoreFromBackupFile,
   } = useRifa();
   const { isAuthenticated, login, logout } = useAdminAuth();
 
@@ -188,6 +190,8 @@ function App() {
           onRelease={releaseNumberAdmin}
           onSaveEdit={updateBuyerInfo}
           onChangeState={setNumberState}
+          onDownloadBackup={downloadBackup}
+          onRestoreBackup={restoreFromBackupFile}
         />
       )}
 
@@ -226,9 +230,13 @@ function AdminPanel({
   onRelease,
   onSaveEdit,
   onChangeState,
+  onDownloadBackup,
+  onRestoreBackup,
 }) {
   const [search, setSearch] = useState('');
   const [tab, setTab] = useState('all'); // all | pending | reserved | sold
+  const [isRestoring, setIsRestoring] = useState(false);
+  const [restoreMessage, setRestoreMessage] = useState(null);
 
   const managedNumbers = useMemo(() => {
     if (!isAuthenticated) return [];
@@ -257,6 +265,27 @@ function AdminPanel({
     };
     return [...result].sort((a, b) => (order[a.state] ?? 9) - (order[b.state] ?? 9));
   }, [isAuthenticated, filterByStates, searchNumbers, tab, search]);
+
+  const handleRestoreFile = async (e) => {
+    const file = e.target.files?.[0];
+    e.target.value = ''; // permite volver a elegir el mismo archivo después
+    if (!file) return;
+
+    const confirmed = window.confirm(
+      '⚠️ Esto va a REEMPLAZAR todos los datos actuales de la rifa con los del archivo de backup.\n\n¿Estás seguro de que quieres continuar?'
+    );
+    if (!confirmed) return;
+
+    setIsRestoring(true);
+    setRestoreMessage(null);
+    const success = await onRestoreBackup(file);
+    setIsRestoring(false);
+    setRestoreMessage(
+      success
+        ? '✅ Backup restaurado correctamente.'
+        : '❌ No se pudo restaurar el backup. Revisa que el archivo sea válido.'
+    );
+  };
 
   return (
     <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center p-4 z-50 overflow-y-auto">
@@ -293,6 +322,38 @@ function AdminPanel({
                   ${(stats?.revenue || 0).toLocaleString('es-CO')}
                 </p>
               </div>
+            </div>
+
+            {/* Backup y Restauración */}
+            <div className="border border-gray-200 rounded-lg p-3 mb-6">
+              <p className="text-xs font-semibold text-gray-500 uppercase mb-2">
+                Respaldo de datos
+              </p>
+              <div className="flex flex-wrap gap-2 items-center">
+                <Button size="sm" variant="secondary" onClick={onDownloadBackup}>
+                  📥 Descargar Backup
+                </Button>
+
+                <label className="inline-flex">
+                  <span className="text-sm px-3 py-1.5 rounded-lg border border-gray-300 bg-white hover:bg-gray-50 cursor-pointer transition-colors">
+                    {isRestoring ? 'Restaurando...' : '📤 Restaurar desde Backup'}
+                  </span>
+                  <input
+                    type="file"
+                    accept="application/json"
+                    onChange={handleRestoreFile}
+                    disabled={isRestoring}
+                    className="hidden"
+                  />
+                </label>
+              </div>
+              {restoreMessage && (
+                <p className="text-sm mt-2 text-gray-700">{restoreMessage}</p>
+              )}
+              <p className="text-xs text-gray-400 mt-2">
+                Recomendado: descarga un backup periódicamente (por ejemplo,
+                cada vez que apruebes varias ventas seguidas).
+              </p>
             </div>
 
             {/* Búsqueda y filtros */}
